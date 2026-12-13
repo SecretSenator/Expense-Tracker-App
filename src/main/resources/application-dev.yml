@@ -1,0 +1,21 @@
+spring:
+  jpa:
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: true
+
+logging:
+  level:
+    com.aryan.expensetracker: DEBUG
+    org.hibernate.SQL: DEBUG
+    org.flywaydb: INFO
+
+management:
+  endpoint:
+    health:
+      show-details: always
+  health:
+    # Avoid health check failure on Day 1 if Redis or Kafka isn't active yet
+    kafka:
+      enabled: false
