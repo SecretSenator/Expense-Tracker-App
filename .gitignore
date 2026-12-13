@@ -20,6 +20,7 @@ buildNumber.properties
 .project
 .classpath
 .factorypath
+PROJECT_PLAN.md
 
 # OS files
 .DS_Store
