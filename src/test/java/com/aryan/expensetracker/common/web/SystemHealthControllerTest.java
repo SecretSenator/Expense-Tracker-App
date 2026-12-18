@@ -6,20 +6,35 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.aryan.expensetracker.common.exception.GlobalExceptionHandler;
-import com.aryan.expensetracker.config.Day1SecurityConfig;
+import com.aryan.expensetracker.config.SecurityConfig;
+import com.aryan.expensetracker.security.JwtAccessDeniedHandler;
+import com.aryan.expensetracker.security.JwtAuthenticationEntryPoint;
+import com.aryan.expensetracker.security.JwtService;
+import com.aryan.expensetracker.security.TokenStore;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(controllers = SystemHealthController.class)
-@Import({Day1SecurityConfig.class, CorrelationIdFilter.class, GlobalExceptionHandler.class})
+@Import({
+    SecurityConfig.class,
+    JwtService.class,
+    JwtAuthenticationEntryPoint.class,
+    JwtAccessDeniedHandler.class,
+    CorrelationIdFilter.class,
+    GlobalExceptionHandler.class
+})
 class SystemHealthControllerTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @MockitoBean
+    private TokenStore tokenStore;
 
     @Test
     void pingReturnsOkWithCorrelationHeader() throws Exception {
@@ -47,9 +62,11 @@ class SystemHealthControllerTest {
     }
 
     @Test
-    void unauthenticatedProtectedRouteIsRejectedBySecurity() throws Exception {
+    void unauthenticatedProtectedRouteIsRejectedWithUnauthorized() throws Exception {
         mockMvc.perform(get("/api/v1/expenses")
                         .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status").value(401))
+                .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
     }
 }

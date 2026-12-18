@@ -47,11 +47,16 @@ public class User extends BaseAuditableEntity {
     }
 
     public User(String email, String passwordHash, String fullName, Role role) {
-        this.email = email.trim().toLowerCase(Locale.ROOT);
+        this.email = normalizeEmail(email);
         this.passwordHash = Objects.requireNonNull(passwordHash, "passwordHash must not be null");
         this.fullName = fullName.trim();
         this.role = role != null ? role : Role.ROLE_USER;
         this.active = true;
+    }
+
+    public static String normalizeEmail(String email) {
+        Objects.requireNonNull(email, "email must not be null");
+        return email.trim().toLowerCase(Locale.ROOT);
     }
 
     public Long getId() {

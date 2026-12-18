@@ -23,8 +23,15 @@ A multi-user expense and monthly budget tracking backend built with **Java 17** 
 - Built [MoneyUtils.java](src/main/java/com/aryan/expensetracker/common/util/MoneyUtils.java) (`BigDecimal` scale-4 `HALF_UP` rounding and currency normalization).
 - Built [CorrelationIdFilter.java](src/main/java/com/aryan/expensetracker/common/web/CorrelationIdFilter.java) (MDC `X-Correlation-Id` tracking) and [GlobalExceptionHandler.java](src/main/java/com/aryan/expensetracker/common/exception/GlobalExceptionHandler.java) (RFC 7807 `ProblemDetail` error responses).
 - Built [DatabaseConnectionFailureAnalyzer.java](src/main/java/com/aryan/expensetracker/config/DatabaseConnectionFailureAnalyzer.java) (registered in [spring.factories](src/main/resources/META-INF/spring.factories)) to give clear troubleshooting steps when MySQL is stopped or uninitialized.
-- Added baseline [Day1SecurityConfig.java](src/main/java/com/aryan/expensetracker/config/Day1SecurityConfig.java), [JpaAuditingConfig.java](src/main/java/com/aryan/expensetracker/config/JpaAuditingConfig.java), [OpenApiConfig.java](src/main/java/com/aryan/expensetracker/config/OpenApiConfig.java), and [SystemHealthController.java](src/main/java/com/aryan/expensetracker/common/web/SystemHealthController.java).
-- Verified 18 unit and `@WebMvcTest` cases passing (`MoneyUtilsTest`, `CorrelationIdFilterTest`, `GlobalExceptionHandlerTest`, `MonthlyBudgetDomainTest`, `DatabaseConnectionFailureAnalyzerTest`, `SystemHealthControllerTest`).
+- Added [JpaAuditingConfig.java](src/main/java/com/aryan/expensetracker/config/JpaAuditingConfig.java), [OpenApiConfig.java](src/main/java/com/aryan/expensetracker/config/OpenApiConfig.java), and [SystemHealthController.java](src/main/java/com/aryan/expensetracker/common/web/SystemHealthController.java).
+
+### 4. Security, JWT Rotation, Redis Blacklist & RBAC (Day 2)
+- Replaced baseline security config with stateless [SecurityConfig.java](src/main/java/com/aryan/expensetracker/config/SecurityConfig.java) (`@EnableMethodSecurity`, `BCryptPasswordEncoder`, `AuthenticationManager`, RFC 7807 `401`/`403` security handlers).
+- Implemented [JwtService.java](src/main/java/com/aryan/expensetracker/security/JwtService.java) (HS256 access/refresh tokens carrying `jti`, `sid`, `uid`, `role`, `token_type`) and [JwtAuthenticationFilter.java](src/main/java/com/aryan/expensetracker/security/JwtAuthenticationFilter.java) (with MDC `userId` propagation and fail-closed revocation checks).
+- Implemented [RedisTokenStore.java](src/main/java/com/aryan/expensetracker/security/RedisTokenStore.java) storing active refresh sessions (`auth:refresh:session:{sid}`), revoked JTIs (`auth:blacklist:jti:{jti}` with remaining TTL), and an atomic Redis Lua script for refresh-token rotation + replay/reuse detection.
+- Built [AuthController.java](src/main/java/com/aryan/expensetracker/auth/web/AuthController.java) (`/api/v1/auth/register`, `/login`, `/refresh`, `/logout`, `/me`) and [AuthService.java](src/main/java/com/aryan/expensetracker/auth/service/AuthService.java).
+- Implemented object-level IDOR ownership & RBAC enforcement via [ResourceAccessGuard.java](src/main/java/com/aryan/expensetracker/security/ResourceAccessGuard.java), [UserController.java](src/main/java/com/aryan/expensetracker/user/web/UserController.java) (`/api/v1/users/{userId}`), and [AdminUserController.java](src/main/java/com/aryan/expensetracker/user/web/AdminUserController.java) (`/api/v1/admin/users`).
+- Verified 48 unit and `@WebMvcTest` cases passing (`JwtServiceTest`, `RedisTokenStoreTest`, `JwtAuthenticationFilterTest`, `ResourceAccessGuardTest`, `CustomUserDetailsServiceTest`, `AuthServiceTest`, `AuthFlowSecurityWebMvcTest`, plus Day 1 suites).
 
 ---
 
@@ -78,6 +85,10 @@ redis-cli ping
 curl -i http://localhost:8080/actuator/health
 curl -i http://localhost:8080/api/v1/system/ping
 curl -i "http://localhost:8080/api/v1/system/ping?simulateError=true"
+# Register & test JWT auth flow
+curl -i -X POST http://localhost:8080/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"fullName":"Aryan Asgar","email":"aryan@example.com","password":"StrongPassword123!"}'
 # Swagger UI: http://localhost:8080/swagger-ui.html
 ```
 

@@ -11,6 +11,9 @@ import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.authentication.DisabledException;
 import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -65,6 +68,26 @@ class GlobalExceptionHandlerTest {
         assertThat(problem.getProperties()).containsEntry("errorCode", "VALIDATION_FAILED");
         Map<String, String> errors = (Map<String, String>) problem.getProperties().get("errors");
         assertThat(errors).containsEntry("amount", "must be greater than 0");
+    }
+
+    @Test
+    void handlesAuthenticationAndAccessDeniedExceptionsWithProperStatuses() {
+        MockHttpServletRequest loginReq = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+
+        ProblemDetail badCreds = handler.handleAuthenticationException(
+                new BadCredentialsException("bad creds"), loginReq);
+        assertThat(badCreds.getStatus()).isEqualTo(HttpStatus.UNAUTHORIZED.value());
+        assertThat(badCreds.getProperties()).containsEntry("errorCode", "UNAUTHORIZED");
+
+        ProblemDetail disabled = handler.handleAuthenticationException(
+                new DisabledException("disabled"), loginReq);
+        assertThat(disabled.getStatus()).isEqualTo(HttpStatus.UNAUTHORIZED.value());
+        assertThat(disabled.getDetail()).contains("disabled");
+
+        ProblemDetail denied = handler.handleAccessDenied(
+                new AccessDeniedException("denied"), new MockHttpServletRequest("GET", "/api/v1/admin/users"));
+        assertThat(denied.getStatus()).isEqualTo(HttpStatus.FORBIDDEN.value());
+        assertThat(denied.getProperties()).containsEntry("errorCode", "ACCESS_DENIED");
     }
 
     @SuppressWarnings("unused")

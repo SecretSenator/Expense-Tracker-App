@@ -1,21 +1,21 @@
 package com.aryan.expensetracker.common.exception;
 
-import com.aryan.expensetracker.common.web.CorrelationIdFilter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
-import java.net.URI;
-import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.DisabledException;
+import org.springframework.security.authentication.LockedException;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -29,7 +29,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 public class GlobalExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
-    private static final String ERROR_TYPE_PREFIX = "urn:expense-tracker:error:";
 
     @ExceptionHandler(AppException.class)
     public ProblemDetail handleAppException(AppException ex, HttpServletRequest request) {
@@ -38,7 +37,33 @@ public class GlobalExceptionHandler {
         } else {
             log.warn("Request failed [{}]: {}", ex.getErrorCode(), ex.getMessage());
         }
-        return buildProblemDetail(ex.getStatus(), ex.getErrorCode(), ex.getMessage(), request);
+        return ProblemDetailFactory.create(ex.getStatus(), ex.getErrorCode(), ex.getMessage(), request);
+    }
+
+    @ExceptionHandler(AuthenticationException.class)
+    public ProblemDetail handleAuthenticationException(
+            AuthenticationException ex, HttpServletRequest request) {
+        log.warn("Authentication failed on {}: {}", request.getRequestURI(), ex.getMessage());
+        String detail;
+        if (ex instanceof DisabledException) {
+            detail = "User account is disabled.";
+        } else if (ex instanceof LockedException) {
+            detail = "User account is locked.";
+        } else {
+            detail = "Invalid email or password.";
+        }
+        return ProblemDetailFactory.create(HttpStatus.UNAUTHORIZED, ErrorCode.UNAUTHORIZED, detail, request);
+    }
+
+    @ExceptionHandler(AccessDeniedException.class)
+    public ProblemDetail handleAccessDenied(
+            AccessDeniedException ex, HttpServletRequest request) {
+        log.warn("Access denied on {}: {}", request.getRequestURI(), ex.getMessage());
+        return ProblemDetailFactory.create(
+                HttpStatus.FORBIDDEN,
+                ErrorCode.ACCESS_DENIED,
+                "You do not have permission to access this resource.",
+                request);
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -49,7 +74,7 @@ public class GlobalExceptionHandler {
             fieldErrors.putIfAbsent(fieldError.getField(), fieldError.getDefaultMessage());
         }
 
-        ProblemDetail problem = buildProblemDetail(
+        ProblemDetail problem = ProblemDetailFactory.create(
                 HttpStatus.BAD_REQUEST,
                 ErrorCode.VALIDATION_FAILED,
                 "Request validation failed for one or more fields.",
@@ -66,7 +91,7 @@ public class GlobalExceptionHandler {
             violations.putIfAbsent(violation.getPropertyPath().toString(), violation.getMessage());
         }
 
-        ProblemDetail problem = buildProblemDetail(
+        ProblemDetail problem = ProblemDetailFactory.create(
                 HttpStatus.BAD_REQUEST,
                 ErrorCode.VALIDATION_FAILED,
                 "Request parameters failed constraint validation.",
@@ -79,7 +104,7 @@ public class GlobalExceptionHandler {
     public ProblemDetail handleUnreadableMessage(
             HttpMessageNotReadableException ex, HttpServletRequest request) {
         log.warn("Unreadable HTTP payload on {}: {}", request.getRequestURI(), ex.getMessage());
-        return buildProblemDetail(
+        return ProblemDetailFactory.create(
                 HttpStatus.BAD_REQUEST,
                 ErrorCode.MALFORMED_REQUEST,
                 "Malformed JSON payload or unsupported field format.",
@@ -90,7 +115,7 @@ public class GlobalExceptionHandler {
     public ProblemDetail handleOptimisticLock(
             OptimisticLockingFailureException ex, HttpServletRequest request) {
         log.warn("Optimistic lock conflict on {}: {}", request.getRequestURI(), ex.getMessage());
-        return buildProblemDetail(
+        return ProblemDetailFactory.create(
                 HttpStatus.CONFLICT,
                 ErrorCode.OPTIMISTIC_LOCK_CONFLICT,
                 "The resource was modified concurrently by another request. Please retry.",
@@ -101,7 +126,7 @@ public class GlobalExceptionHandler {
     public ProblemDetail handleDataIntegrityViolation(
             DataIntegrityViolationException ex, HttpServletRequest request) {
         log.warn("Data integrity violation on {}: {}", request.getRequestURI(), ex.getMostSpecificCause().getMessage());
-        return buildProblemDetail(
+        return ProblemDetailFactory.create(
                 HttpStatus.CONFLICT,
                 ErrorCode.DATA_CONFLICT,
                 "Operation conflicts with existing data constraints.",
@@ -111,29 +136,10 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public ProblemDetail handleUnexpectedException(Exception ex, HttpServletRequest request) {
         log.error("Unhandled exception processing {} {}", request.getMethod(), request.getRequestURI(), ex);
-        return buildProblemDetail(
+        return ProblemDetailFactory.create(
                 HttpStatus.INTERNAL_SERVER_ERROR,
                 ErrorCode.INTERNAL_ERROR,
                 "An unexpected internal error occurred.",
                 request);
-    }
-
-    private ProblemDetail buildProblemDetail(
-            HttpStatus status,
-            ErrorCode errorCode,
-            String detail,
-            HttpServletRequest request) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
-        problem.setTitle(errorCode.getTitle());
-        problem.setType(URI.create(ERROR_TYPE_PREFIX + errorCode.getSlug()));
-        problem.setInstance(URI.create(request.getRequestURI()));
-        problem.setProperty("errorCode", errorCode.name());
-        problem.setProperty("timestamp", Instant.now());
-
-        String correlationId = MDC.get(CorrelationIdFilter.CORRELATION_ID_MDC_KEY);
-        if (correlationId != null) {
-            problem.setProperty("correlationId", correlationId);
-        }
-        return problem;
     }
 }
