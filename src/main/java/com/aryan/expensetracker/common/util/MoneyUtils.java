@@ -1,5 +1,6 @@
 package com.aryan.expensetracker.common.util;
 
+import com.aryan.expensetracker.common.exception.BusinessValidationException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.Currency;
@@ -61,6 +62,17 @@ public final class MoneyUtils {
         String normalized = currencyCode.trim().toUpperCase(Locale.ROOT);
         Currency.getInstance(normalized);
         return normalized;
+    }
+
+    /**
+     * Validates an ISO-4217 currency code, translating invalid codes into HTTP 400 domain errors.
+     */
+    public static String requireValidCurrency(String currencyCode) {
+        try {
+            return normalizeCurrency(currencyCode);
+        } catch (IllegalArgumentException ex) {
+            throw new BusinessValidationException("Unsupported ISO-4217 currency code: " + currencyCode);
+        }
     }
 
     /**

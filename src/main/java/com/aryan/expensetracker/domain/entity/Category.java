@@ -87,6 +87,11 @@ public class Category extends BaseAuditableEntity {
         this.description = description != null ? description.trim() : null;
     }
 
+    public void restore(String name, String description) {
+        this.deleted = false;
+        updateDetails(name, description);
+    }
+
     public void markDeleted() {
         this.deleted = true;
     }

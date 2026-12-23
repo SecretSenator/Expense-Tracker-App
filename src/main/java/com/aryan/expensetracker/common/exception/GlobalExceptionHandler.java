@@ -18,8 +18,10 @@ import org.springframework.security.authentication.LockedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 /**
  * Centralized exception handler producing RFC 7807 {@link ProblemDetail} payloads
@@ -108,6 +110,16 @@ public class GlobalExceptionHandler {
                 HttpStatus.BAD_REQUEST,
                 ErrorCode.MALFORMED_REQUEST,
                 "Malformed JSON payload or unsupported field format.",
+                request);
+    }
+
+    @ExceptionHandler({MethodArgumentTypeMismatchException.class, MissingServletRequestParameterException.class})
+    public ProblemDetail handleParameterBindingError(Exception ex, HttpServletRequest request) {
+        log.warn("Invalid request parameter on {}: {}", request.getRequestURI(), ex.getMessage());
+        return ProblemDetailFactory.create(
+                HttpStatus.BAD_REQUEST,
+                ErrorCode.VALIDATION_FAILED,
+                "Invalid or missing request parameter.",
                 request);
     }
 
