@@ -40,6 +40,21 @@ A multi-user expense and monthly budget tracking backend built with **Java 17** 
 - Built two-tier (Redis + MySQL) [IdempotencyService.java](src/main/java/com/aryan/expensetracker/idempotency/IdempotencyService.java) and [RedisIdempotencyCache.java](src/main/java/com/aryan/expensetracker/idempotency/RedisIdempotencyCache.java) for [ExpenseController.java](src/main/java/com/aryan/expensetracker/expense/web/ExpenseController.java) & [ExpenseService.java](src/main/java/com/aryan/expensetracker/expense/service/ExpenseService.java) (`/api/v1/expenses`), replaying identical retries (`201` + `X-Idempotency-Replayed: true`) and rejecting payload conflicts with `409 IDEMPOTENCY_CONFLICT`.
 - Verified 68 unit, `@WebMvcTest`, and multi-threaded `ExecutorService`/`CountDownLatch` concurrency test cases passing (`Day3ConcurrencyTest`, `IdempotencyServiceTest`, `RedisIdempotencyCacheTest`, `OptimisticLockRetryExecutorTest`, `CategoryServiceTest`, `MonthlyBudgetServiceTest`, `ExpenseServiceTest`, `ExpenseBudgetCategoryWebMvcTest`, plus Day 1–2 suites).
 
+### 6. JPA Specifications, Keyset Pagination & MySQL Query Tuning (Day 4)
+- Implemented dynamic multi-criteria filtering via [ExpenseSpecification.java](src/main/java/com/aryan/expensetracker/domain/repository/ExpenseSpecification.java) and [ExpenseFilterCriteria.java](src/main/java/com/aryan/expensetracker/expense/dto/ExpenseFilterCriteria.java) (`startDate`, `endDate`, `categoryId`, `minAmount`, `maxAmount`, `search` across `description`/`merchant` with escaped `!`/`%`/`_` `LIKE` wildcards, `paymentMethod`, and `currency`) with strict user isolation, soft-delete filtering, and sort-field allowlisting in [ExpenseService.java](src/main/java/com/aryan/expensetracker/expense/service/ExpenseService.java).
+- Eliminated N+1 queries on offset pagination (`GET /api/v1/expenses`) via `@EntityGraph(attributePaths = {"category", "user"})` on [ExpenseRepository.java](src/main/java/com/aryan/expensetracker/domain/repository/ExpenseRepository.java), and implemented keyset/cursor pagination (`GET /api/v1/expenses/feed`) via [ExpenseQueryRepositoryImpl.java](src/main/java/com/aryan/expensetracker/domain/repository/ExpenseQueryRepositoryImpl.java), [ExpenseCursor.java](src/main/java/com/aryan/expensetracker/expense/dto/ExpenseCursor.java), and [CursorPageResponse.java](src/main/java/com/aryan/expensetracker/common/web/CursorPageResponse.java) using a JPA Criteria DTO projection (`size + 1` fetch, zero `COUNT(*)`, no `users` join).
+- Added single-query JPQL aggregation projections (`summarizeByCurrency`, `summarizeByCategory`) and [ExpenseAnalyticsService.java](src/main/java/com/aryan/expensetracker/expense/service/ExpenseAnalyticsService.java) powering `GET /api/v1/expenses/summary` and `GET /api/v1/expenses/summary/categories` with currency-grouped `BigDecimal` math and per-currency category share percentages.
+- Created Flyway migration [V2__query_optimization_indexes.sql](src/main/resources/db/migration/V2__query_optimization_indexes.sql) adding composite B-Tree indexes `idx_expenses_user_deleted_date_id`, `idx_expenses_user_deleted_category_date_id`, and covering index `idx_expenses_user_deleted_date_summary`, alongside HikariCP prepared-statement cache tuning and `max-page-size: 100` in [application.yml](src/main/resources/application.yml).
+- Verified zero N+1 SQL statements (`2` SQLs for offset `Page`, `1` SQL per cursor feed page, `1` SQL per summary/breakdown query) via Hibernate `Statistics` in [Day4MySqlQueryTuningIT.java](src/test/java/com/aryan/expensetracker/integration/Day4MySqlQueryTuningIT.java), plus 78 unit & `@WebMvcTest` tests passing (`ExpenseCursorTest`, `ExpenseSpecificationTest`, `ExpenseAnalyticsServiceTest`, updated `ExpenseServiceTest` & `ExpenseBudgetCategoryWebMvcTest`).
+
+#### MySQL 8.4 `EXPLAIN ANALYZE` Benchmarks (55,000 Rows: 50k Active + 1k Deleted for User 1, 4k for User 2)
+| Query Scenario | Before `V2` (`V1` Schema) | After `V2` Indexes | Plan & Improvement |
+| :--- | :--- | :--- | :--- |
+| Deep page at row 40,000 (`OFFSET 40000` vs Keyset Cursor) | `47.2 ms` (`OFFSET 40000`) | `0.0424 ms` (Keyset Cursor) / `37.9 ms` (`OFFSET`) | `Index range scan` on `idx_expenses_user_deleted_date_id` (~1,113x faster vs `V1` offset) |
+| Category + 6-month date range feed (`LIMIT 20`) | `8.98 ms` (`Index Merge Intersection` + filesort) | `0.0499 ms` | `Index range scan` stopping after 20 rows (~180x faster) |
+| Monthly summary (`GROUP BY currency`, Dec 2026) | `22.0 ms` (51k-row `idx_expenses_user_id` scan) | `0.908 ms` | `Covering index range scan` on `idx_expenses_user_deleted_date_summary` (~24x faster) |
+| Category breakdown (`GROUP BY category_id, currency`, Dec 2026) | `23.7 ms` (51k-row scan + 2,138 category lookups) | `1.29 ms` | `Covering index range scan` on `idx_expenses_user_deleted_date_summary` (~18x faster) |
+
 ---
 
 ## Important Commands Run & Debugging Steps
@@ -121,7 +136,7 @@ All runtime settings live in [application.yml](src/main/resources/application.ym
 | `MYSQL_USER` | `expense_user` | DB username |
 | `MYSQL_PASSWORD` | `expense_pass` | DB password |
 
-- **Schema Migrations:** Flyway runs [V1__init_schema.sql](src/main/resources/db/migration/V1__init_schema.sql) automatically on startup (`ddl-auto: validate` verifies Hibernate entities match the SQL tables).
+- **Schema Migrations:** Flyway runs [V1__init_schema.sql](src/main/resources/db/migration/V1__init_schema.sql) and [V2__query_optimization_indexes.sql](src/main/resources/db/migration/V2__query_optimization_indexes.sql) automatically on startup (`ddl-auto: validate` verifies Hibernate entities match the SQL tables).
 - **SQL GUI (`DBeaver Community` or `TablePlus`):**
   - Install: `brew install --cask dbeaver-community` (free all-in-one for MySQL/PostgreSQL/Oracle) or `brew install --cask tableplus` (clean Mac UI supporting MySQL + Redis)
   - **Type:** `MySQL` (`Standard TCP/IP`) | **Host:** `127.0.0.1` | **Port:** `3306`

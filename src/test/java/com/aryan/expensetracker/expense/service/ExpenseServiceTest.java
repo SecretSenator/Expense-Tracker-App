@@ -3,6 +3,7 @@ package com.aryan.expensetracker.expense.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -17,6 +18,7 @@ import com.aryan.expensetracker.common.exception.ConflictException;
 import com.aryan.expensetracker.common.exception.ErrorCode;
 import com.aryan.expensetracker.common.exception.ForbiddenException;
 import com.aryan.expensetracker.common.exception.ResourceNotFoundException;
+import com.aryan.expensetracker.common.web.CursorPageResponse;
 import com.aryan.expensetracker.domain.entity.Category;
 import com.aryan.expensetracker.domain.entity.Expense;
 import com.aryan.expensetracker.domain.entity.MonthlyBudget;
@@ -28,6 +30,8 @@ import com.aryan.expensetracker.domain.repository.IdempotencyRecordRepository;
 import com.aryan.expensetracker.domain.repository.MonthlyBudgetRepository;
 import com.aryan.expensetracker.domain.repository.UserRepository;
 import com.aryan.expensetracker.expense.dto.CreateExpenseRequest;
+import com.aryan.expensetracker.expense.dto.ExpenseCursor;
+import com.aryan.expensetracker.expense.dto.ExpenseFilterCriteria;
 import com.aryan.expensetracker.expense.dto.ExpenseResponse;
 import com.aryan.expensetracker.expense.dto.UpdateExpenseRequest;
 import com.aryan.expensetracker.idempotency.IdempotencyCache;
@@ -45,9 +49,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
@@ -258,5 +270,103 @@ class ExpenseServiceTest {
         when(expenseRepository.findWithDetailsById(99L)).thenReturn(Optional.of(otherExpense));
         assertThatThrownBy(() -> expenseService.getExpense(99L, user1Principal))
                 .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void listsExpensesWithNormalizedSortAllowlistAndRejectsInvalidFiltersOrSort() {
+        Expense e1 = new Expense(
+                user1, foodCategory, new BigDecimal("180.00"), "INR",
+                "Dinner", "Bistro", LocalDate.of(2026, 12, 22), PaymentMethod.CARD);
+        ReflectionTestUtils.setField(e1, "id", 10L);
+
+        when(expenseRepository.findAll(any(Specification.class), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(e1)));
+
+        ExpenseFilterCriteria filter = new ExpenseFilterCriteria(
+                LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 31),
+                10L, new BigDecimal("50"), new BigDecimal("500"),
+                "dinner", PaymentMethod.CARD, "inr");
+
+        Page<ExpenseResponse> page = expenseService.listExpenses(
+                filter,
+                PageRequest.of(0, 20, Sort.by(Sort.Order.asc("categoryName"))),
+                user1Principal);
+
+        assertThat(page.getContent()).hasSize(1);
+        ArgumentCaptor<Pageable> pageableCaptor = ArgumentCaptor.forClass(Pageable.class);
+        verify(expenseRepository).findAll(any(Specification.class), pageableCaptor.capture());
+        Sort capturedSort = pageableCaptor.getValue().getSort();
+        assertThat(capturedSort.getOrderFor("category.name")).isNotNull();
+        assertThat(capturedSort.getOrderFor("id")).isNotNull();
+
+        assertThatThrownBy(() -> expenseService.listExpenses(
+                ExpenseFilterCriteria.empty(),
+                PageRequest.of(0, 20, Sort.by("passwordHash")),
+                user1Principal))
+                .isInstanceOf(BusinessValidationException.class);
+
+        assertThatThrownBy(() -> expenseService.listExpenses(
+                new ExpenseFilterCriteria(
+                        LocalDate.of(2026, 12, 31), LocalDate.of(2026, 12, 1),
+                        null, null, null, null, null, null),
+                PageRequest.of(0, 20),
+                user1Principal))
+                .isInstanceOf(BusinessValidationException.class);
+
+        assertThatThrownBy(() -> expenseService.listExpenses(
+                new ExpenseFilterCriteria(
+                        null, null, null,
+                        new BigDecimal("500"), new BigDecimal("100"),
+                        null, null, null),
+                PageRequest.of(0, 20),
+                user1Principal))
+                .isInstanceOf(BusinessValidationException.class);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void listsExpensesFeedWithNextCursorAndTerminalPage() {
+        ExpenseResponse item1 = new ExpenseResponse(
+                30L, 1L, 10L, "Food & Dining", new BigDecimal("300.0000"),
+                "INR", "Dinner", "Cafe", LocalDate.of(2026, 12, 22),
+                PaymentMethod.UPI, 0L, FIXED_NOW, FIXED_NOW, "u1", "u1");
+        ExpenseResponse item2 = new ExpenseResponse(
+                29L, 1L, 10L, "Food & Dining", new BigDecimal("200.0000"),
+                "INR", "Lunch", "Cafe", LocalDate.of(2026, 12, 21),
+                PaymentMethod.UPI, 0L, FIXED_NOW, FIXED_NOW, "u1", "u1");
+        ExpenseResponse item3 = new ExpenseResponse(
+                28L, 1L, 10L, "Food & Dining", new BigDecimal("100.0000"),
+                "INR", "Coffee", "Cafe", LocalDate.of(2026, 12, 21),
+                PaymentMethod.CASH, 0L, FIXED_NOW, FIXED_NOW, "u1", "u1");
+
+        // Returning size + 1 (3 items for size=2) sets hasNext=true and nextCursor for item2
+        when(expenseRepository.findFeed(any(Specification.class), anyInt()))
+                .thenReturn(List.of(item1, item2, item3))
+                .thenReturn(List.of(item3));
+
+        CursorPageResponse<ExpenseResponse> page1 = expenseService.listExpensesFeed(
+                ExpenseFilterCriteria.empty(), null, 2, user1Principal);
+
+        assertThat(page1.items()).containsExactly(item1, item2);
+        assertThat(page1.hasNext()).isTrue();
+        assertThat(page1.size()).isEqualTo(2);
+        assertThat(ExpenseCursor.decode(page1.nextCursor()))
+                .isEqualTo(new ExpenseCursor(LocalDate.of(2026, 12, 21), 29L));
+
+        CursorPageResponse<ExpenseResponse> page2 = expenseService.listExpensesFeed(
+                ExpenseFilterCriteria.empty(), page1.nextCursor(), 2, user1Principal);
+
+        assertThat(page2.items()).containsExactly(item3);
+        assertThat(page2.hasNext()).isFalse();
+        assertThat(page2.nextCursor()).isNull();
+        assertThat(page2.size()).isEqualTo(1);
+
+        assertThatThrownBy(() -> expenseService.listExpensesFeed(
+                ExpenseFilterCriteria.empty(), null, 101, user1Principal))
+                .isInstanceOf(BusinessValidationException.class);
+        assertThatThrownBy(() -> expenseService.listExpensesFeed(
+                ExpenseFilterCriteria.empty(), "bad-cursor", 20, user1Principal))
+                .isInstanceOf(BusinessValidationException.class);
     }
 }

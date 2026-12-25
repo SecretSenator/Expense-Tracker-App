@@ -16,6 +16,8 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.DisabledException;
 import org.springframework.security.authentication.LockedException;
 import org.springframework.security.core.AuthenticationException;
+import org.springframework.validation.BindException;
+import org.springframework.validation.BindingResult;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
@@ -71,8 +73,17 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ProblemDetail handleMethodArgumentNotValid(
             MethodArgumentNotValidException ex, HttpServletRequest request) {
+        return buildValidationProblem(ex.getBindingResult(), request);
+    }
+
+    @ExceptionHandler(BindException.class)
+    public ProblemDetail handleBindException(BindException ex, HttpServletRequest request) {
+        return buildValidationProblem(ex.getBindingResult(), request);
+    }
+
+    private ProblemDetail buildValidationProblem(BindingResult bindingResult, HttpServletRequest request) {
         Map<String, String> fieldErrors = new LinkedHashMap<>();
-        for (FieldError fieldError : ex.getBindingResult().getFieldErrors()) {
+        for (FieldError fieldError : bindingResult.getFieldErrors()) {
             fieldErrors.putIfAbsent(fieldError.getField(), fieldError.getDefaultMessage());
         }
 
