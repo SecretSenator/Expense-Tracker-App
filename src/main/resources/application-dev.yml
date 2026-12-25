@@ -1,4 +1,7 @@
 spring:
+  datasource:
+    hikari:
+      leak-detection-threshold: 10000
   jpa:
     show-sql: false
     properties:

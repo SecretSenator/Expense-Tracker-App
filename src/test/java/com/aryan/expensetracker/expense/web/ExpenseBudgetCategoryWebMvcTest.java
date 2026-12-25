@@ -27,13 +27,20 @@ import com.aryan.expensetracker.common.exception.ErrorCode;
 import com.aryan.expensetracker.common.exception.ForbiddenException;
 import com.aryan.expensetracker.common.exception.GlobalExceptionHandler;
 import com.aryan.expensetracker.common.web.CorrelationIdFilter;
+import com.aryan.expensetracker.common.web.CursorPageResponse;
 import com.aryan.expensetracker.config.SecurityConfig;
 import com.aryan.expensetracker.domain.entity.PaymentMethod;
 import com.aryan.expensetracker.domain.entity.Role;
 import com.aryan.expensetracker.domain.entity.User;
+import com.aryan.expensetracker.expense.dto.CategoryBreakdownItemResponse;
+import com.aryan.expensetracker.expense.dto.CategoryBreakdownResponse;
 import com.aryan.expensetracker.expense.dto.CreateExpenseRequest;
+import com.aryan.expensetracker.expense.dto.CurrencySummaryResponse;
+import com.aryan.expensetracker.expense.dto.ExpenseFilterCriteria;
 import com.aryan.expensetracker.expense.dto.ExpenseResponse;
+import com.aryan.expensetracker.expense.dto.MonthlyExpenseSummaryResponse;
 import com.aryan.expensetracker.expense.dto.UpdateExpenseRequest;
+import com.aryan.expensetracker.expense.service.ExpenseAnalyticsService;
 import com.aryan.expensetracker.expense.service.ExpenseService;
 import com.aryan.expensetracker.idempotency.IdempotencyService.IdempotentResult;
 import com.aryan.expensetracker.security.JwtAccessDeniedHandler;
@@ -95,6 +102,9 @@ class ExpenseBudgetCategoryWebMvcTest {
     @MockitoBean
     private ExpenseService expenseService;
 
+    @MockitoBean
+    private ExpenseAnalyticsService expenseAnalyticsService;
+
     private String userToken;
 
     @BeforeEach
@@ -115,6 +125,14 @@ class ExpenseBudgetCategoryWebMvcTest {
                 .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
 
         mockMvc.perform(get("/api/v1/expenses"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
+
+        mockMvc.perform(get("/api/v1/expenses/feed"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
+
+        mockMvc.perform(get("/api/v1/expenses/summary"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
     }
@@ -286,12 +304,70 @@ class ExpenseBudgetCategoryWebMvcTest {
                 .andExpect(jsonPath("$.errorCode").value("VALIDATION_FAILED"));
 
         // List, cross-user 403, and delete 204
-        when(expenseService.listExpenses(any(Pageable.class), any()))
+        when(expenseService.listExpenses(any(ExpenseFilterCriteria.class), any(Pageable.class), any()))
                 .thenReturn(new PageImpl<>(List.of(expense)));
         mockMvc.perform(get("/api/v1/expenses")
+                        .param("startDate", "2026-12-01")
+                        .param("endDate", "2026-12-31")
+                        .param("categoryId", "10")
+                        .param("minAmount", "100")
+                        .param("maxAmount", "500")
+                        .param("search", "lunch")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content[0].id").value(500));
+
+        // Malformed query filter date triggers 400 VALIDATION_FAILED
+        mockMvc.perform(get("/api/v1/expenses")
+                        .param("startDate", "not-a-date")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("VALIDATION_FAILED"));
+
+        // Cursor feed endpoint
+        when(expenseService.listExpensesFeed(any(ExpenseFilterCriteria.class), eq("cursor-1"), eq(10), any()))
+                .thenReturn(new CursorPageResponse<>(List.of(expense), "cursor-2", true, 1));
+        mockMvc.perform(get("/api/v1/expenses/feed")
+                        .param("cursor", "cursor-1")
+                        .param("size", "10")
+                        .param("categoryId", "10")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].id").value(500))
+                .andExpect(jsonPath("$.nextCursor").value("cursor-2"))
+                .andExpect(jsonPath("$.hasNext").value(true))
+                .andExpect(jsonPath("$.size").value(1));
+
+        // Summary & category breakdown endpoints
+        when(expenseAnalyticsService.getMonthlySummary(eq(2026), eq(12), eq("INR"), any()))
+                .thenReturn(new MonthlyExpenseSummaryResponse(
+                        2026, 12, LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 31), 1L,
+                        List.of(new CurrencySummaryResponse(
+                                "INR", 1L, new BigDecimal("250.0000"),
+                                new BigDecimal("250.0000"), new BigDecimal("250.0000"), new BigDecimal("250.0000")))));
+        mockMvc.perform(get("/api/v1/expenses/summary")
+                        .param("year", "2026")
+                        .param("month", "12")
+                        .param("currency", "INR")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalCount").value(1))
+                .andExpect(jsonPath("$.byCurrency[0].currency").value("INR"));
+
+        when(expenseAnalyticsService.getCategoryBreakdown(
+                eq(2026), eq(12), eq(null), eq(null), eq(null), any()))
+                .thenReturn(new CategoryBreakdownResponse(
+                        LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 31), 1L,
+                        List.of(new CategoryBreakdownItemResponse(
+                                10L, "Food & Dining", "INR", 1L,
+                                new BigDecimal("250.0000"), new BigDecimal("100.00")))));
+        mockMvc.perform(get("/api/v1/expenses/summary/categories")
+                        .param("year", "2026")
+                        .param("month", "12")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.categories[0].categoryName").value("Food & Dining"))
+                .andExpect(jsonPath("$.categories[0].sharePercentage").value(100.0));
 
         when(expenseService.getExpense(eq(500L), any())).thenReturn(expense);
         mockMvc.perform(get("/api/v1/expenses/500")
