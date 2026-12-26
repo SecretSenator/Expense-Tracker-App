@@ -1,6 +1,7 @@
 package com.aryan.expensetracker.expense.service;
 
 import com.aryan.expensetracker.budget.service.BudgetSpendingTracker;
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.category.service.CategoryService;
 import com.aryan.expensetracker.common.concurrency.OptimisticLockRetryExecutor;
 import com.aryan.expensetracker.common.exception.BusinessValidationException;
@@ -30,6 +31,7 @@ import com.aryan.expensetracker.security.UserPrincipal;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -73,6 +75,12 @@ public class ExpenseService {
             PaymentMethod paymentMethod) {
     }
 
+    private record UpdateExpenseOutcome(
+            ExpenseResponse response,
+            YearMonth previousPeriod,
+            YearMonth currentPeriod) {
+    }
+
     private final ExpenseRepository expenseRepository;
     private final UserRepository userRepository;
     private final CategoryService categoryService;
@@ -80,6 +88,7 @@ public class ExpenseService {
     private final IdempotencyService idempotencyService;
     private final OptimisticLockRetryExecutor optimisticLockRetryExecutor;
     private final ResourceAccessGuard resourceAccessGuard;
+    private final ExpenseSummaryCache expenseSummaryCache;
     private final Clock clock;
 
     @Autowired
@@ -90,7 +99,8 @@ public class ExpenseService {
             BudgetSpendingTracker budgetSpendingTracker,
             IdempotencyService idempotencyService,
             OptimisticLockRetryExecutor optimisticLockRetryExecutor,
-            ResourceAccessGuard resourceAccessGuard) {
+            ResourceAccessGuard resourceAccessGuard,
+            ExpenseSummaryCache expenseSummaryCache) {
         this(
                 expenseRepository,
                 userRepository,
@@ -99,6 +109,7 @@ public class ExpenseService {
                 idempotencyService,
                 optimisticLockRetryExecutor,
                 resourceAccessGuard,
+                expenseSummaryCache,
                 Clock.systemUTC());
     }
 
@@ -110,6 +121,7 @@ public class ExpenseService {
             IdempotencyService idempotencyService,
             OptimisticLockRetryExecutor optimisticLockRetryExecutor,
             ResourceAccessGuard resourceAccessGuard,
+            ExpenseSummaryCache expenseSummaryCache,
             Clock clock) {
         this.expenseRepository = expenseRepository;
         this.userRepository = userRepository;
@@ -118,6 +130,7 @@ public class ExpenseService {
         this.idempotencyService = idempotencyService;
         this.optimisticLockRetryExecutor = optimisticLockRetryExecutor;
         this.resourceAccessGuard = resourceAccessGuard;
+        this.expenseSummaryCache = Objects.requireNonNull(expenseSummaryCache, "expenseSummaryCache must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
@@ -139,7 +152,7 @@ public class ExpenseService {
                 request.expenseDate(),
                 paymentMethod);
 
-        return idempotencyService.executeIdempotent(
+        IdempotentResult<ExpenseResponse> result = idempotencyService.executeIdempotent(
                 principal.getId(),
                 idempotencyKey,
                 "POST",
@@ -148,6 +161,13 @@ public class ExpenseService {
                 HttpStatus.CREATED.value(),
                 ExpenseResponse.class,
                 () -> persistNewExpense(principal, request, normalizedAmount, normalizedCurrency, paymentMethod));
+
+        if (!result.replayed() && result.body() != null && result.body().expenseDate() != null) {
+            expenseSummaryCache.evictForUserMonth(
+                    principal.getId(),
+                    YearMonth.from(result.body().expenseDate()));
+        }
+        return result;
     }
 
     @Transactional(readOnly = true)
@@ -210,7 +230,7 @@ public class ExpenseService {
         BigDecimal normalizedAmount = requirePositiveAmount(request.amount());
         String normalizedCurrency = MoneyUtils.requireValidCurrency(request.currency());
 
-        return optimisticLockRetryExecutor.executeInTransaction(() -> {
+        UpdateExpenseOutcome outcome = optimisticLockRetryExecutor.executeInTransaction(() -> {
             Expense expense = requireOwnedActiveExpense(expenseId, principal);
             if (request.version() != null && !Objects.equals(request.version(), expense.getVersion())) {
                 throw new ConflictException(
@@ -245,13 +265,22 @@ public class ExpenseService {
                     saved.getExpenseDate().getMonthValue(),
                     saved.getAmount(),
                     saved.getCurrency());
-            return ExpenseResponse.from(saved);
+            return new UpdateExpenseOutcome(
+                    ExpenseResponse.from(saved),
+                    YearMonth.of(oldYear, oldMonth),
+                    YearMonth.from(saved.getExpenseDate()));
         });
+
+        expenseSummaryCache.evictForUserMonth(principal.getId(), outcome.previousPeriod());
+        if (!Objects.equals(outcome.previousPeriod(), outcome.currentPeriod())) {
+            expenseSummaryCache.evictForUserMonth(principal.getId(), outcome.currentPeriod());
+        }
+        return outcome.response();
     }
 
     public void deleteExpense(Long expenseId, UserPrincipal currentUser) {
         UserPrincipal principal = requirePrincipal(currentUser);
-        optimisticLockRetryExecutor.executeInTransaction(() -> {
+        YearMonth deletedPeriod = optimisticLockRetryExecutor.executeInTransaction(() -> {
             Expense expense = requireOwnedActiveExpense(expenseId, principal);
             expense.markDeleted(clock.instant());
             Expense saved = expenseRepository.saveAndFlush(expense);
@@ -261,8 +290,9 @@ public class ExpenseService {
                     saved.getExpenseDate().getYear(),
                     saved.getExpenseDate().getMonthValue(),
                     saved.getAmount());
-            return null;
+            return YearMonth.from(saved.getExpenseDate());
         });
+        expenseSummaryCache.evictForUserMonth(principal.getId(), deletedPeriod);
     }
 
     private ExpenseResponse persistNewExpense(

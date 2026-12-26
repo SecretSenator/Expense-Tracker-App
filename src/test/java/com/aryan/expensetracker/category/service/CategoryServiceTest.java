@@ -4,9 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.category.dto.CategoryResponse;
 import com.aryan.expensetracker.category.dto.CreateCategoryRequest;
 import com.aryan.expensetracker.category.dto.UpdateCategoryRequest;
@@ -35,6 +37,7 @@ class CategoryServiceTest {
     private ExpenseRepository expenseRepository;
     private MonthlyBudgetRepository monthlyBudgetRepository;
     private UserRepository userRepository;
+    private ExpenseSummaryCache expenseSummaryCache;
     private CategoryService categoryService;
 
     private User user1;
@@ -50,12 +53,14 @@ class CategoryServiceTest {
         expenseRepository = mock(ExpenseRepository.class);
         monthlyBudgetRepository = mock(MonthlyBudgetRepository.class);
         userRepository = mock(UserRepository.class);
+        expenseSummaryCache = mock(ExpenseSummaryCache.class);
         categoryService = new CategoryService(
                 categoryRepository,
                 expenseRepository,
                 monthlyBudgetRepository,
                 userRepository,
-                new ResourceAccessGuard());
+                new ResourceAccessGuard(),
+                expenseSummaryCache);
 
         user1 = new User("u1@example.com", "hash", "User One", Role.ROLE_USER);
         ReflectionTestUtils.setField(user1, "id", 1L);
@@ -140,5 +145,25 @@ class CategoryServiceTest {
 
         assertThatThrownBy(() -> categoryService.getCategory(20L, user1Principal))
                 .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    void evictsUserSummaryCachesOnlyWhenCategoryNameChanges() {
+        when(categoryRepository.findWithUserById(20L)).thenReturn(Optional.of(user1Category));
+        when(categoryRepository.existsBySystemDefaultTrueAndDeletedFalseAndNameIgnoreCase("Specialty Coffee"))
+                .thenReturn(false);
+        when(categoryRepository.findByUserIdAndNameIgnoreCase(1L, "Specialty Coffee"))
+                .thenReturn(Optional.empty());
+        when(categoryRepository.saveAndFlush(user1Category)).thenReturn(user1Category);
+
+        // Same name, description change only -> no cache eviction
+        categoryService.updateCategory(
+                20L, new UpdateCategoryRequest("Coffee", "Morning brew", 1L), user1Principal);
+        verify(expenseSummaryCache, never()).evictAllForUser(1L);
+
+        // Name changed -> evicts user summary caches
+        categoryService.updateCategory(
+                20L, new UpdateCategoryRequest("Specialty Coffee", "Morning brew", 1L), user1Principal);
+        verify(expenseSummaryCache).evictAllForUser(1L);
     }
 }

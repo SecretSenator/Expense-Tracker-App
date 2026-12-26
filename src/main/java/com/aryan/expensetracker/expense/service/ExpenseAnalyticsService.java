@@ -1,5 +1,6 @@
 package com.aryan.expensetracker.expense.service;
 
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.common.exception.BusinessValidationException;
 import com.aryan.expensetracker.common.exception.UnauthorizedException;
 import com.aryan.expensetracker.common.util.MoneyUtils;
@@ -21,11 +22,15 @@ import java.util.Map;
 import java.util.Objects;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Computes optimized single-query monthly spending summaries and category breakdowns
- * grouped per currency to preserve exact {@link BigDecimal} financial semantics.
+ * grouped per currency, backed by Redis cache-aside summaries so cache hits require
+ * zero database connections.
  */
 @Service
 public class ExpenseAnalyticsService {
@@ -34,19 +39,33 @@ public class ExpenseAnalyticsService {
     private static final int MAX_YEAR = 2100;
 
     private final ExpenseRepository expenseRepository;
+    private final ExpenseSummaryCache expenseSummaryCache;
+    private final TransactionOperations readTxOperations;
     private final Clock clock;
 
     @Autowired
-    public ExpenseAnalyticsService(ExpenseRepository expenseRepository) {
-        this(expenseRepository, Clock.systemUTC());
+    public ExpenseAnalyticsService(
+            ExpenseRepository expenseRepository,
+            ExpenseSummaryCache expenseSummaryCache,
+            PlatformTransactionManager transactionManager) {
+        this(
+                expenseRepository,
+                expenseSummaryCache,
+                createReadOnlyTemplate(transactionManager),
+                Clock.systemUTC());
     }
 
-    public ExpenseAnalyticsService(ExpenseRepository expenseRepository, Clock clock) {
-        this.expenseRepository = expenseRepository;
+    public ExpenseAnalyticsService(
+            ExpenseRepository expenseRepository,
+            ExpenseSummaryCache expenseSummaryCache,
+            TransactionOperations readTxOperations,
+            Clock clock) {
+        this.expenseRepository = Objects.requireNonNull(expenseRepository, "expenseRepository must not be null");
+        this.expenseSummaryCache = Objects.requireNonNull(expenseSummaryCache, "expenseSummaryCache must not be null");
+        this.readTxOperations = Objects.requireNonNull(readTxOperations, "readTxOperations must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
-    @Transactional(readOnly = true)
     public MonthlyExpenseSummaryResponse getMonthlySummary(
             Integer year,
             Integer month,
@@ -55,11 +74,44 @@ public class ExpenseAnalyticsService {
         UserPrincipal principal = requirePrincipal(currentUser);
         YearMonth period = resolveYearMonth(year, month);
         String normalizedCurrency = normalizeOptionalCurrency(currency);
+
+        return expenseSummaryCache.getOrLoadMonthlySummary(
+                principal.getId(),
+                period,
+                normalizedCurrency,
+                () -> readTxOperations.execute(status ->
+                        loadMonthlySummary(principal.getId(), period, normalizedCurrency)));
+    }
+
+    public CategoryBreakdownResponse getCategoryBreakdown(
+            Integer year,
+            Integer month,
+            LocalDate startDate,
+            LocalDate endDate,
+            String currency,
+            UserPrincipal currentUser) {
+        UserPrincipal principal = requirePrincipal(currentUser);
+        DateWindow window = resolveDateWindow(year, month, startDate, endDate);
+        String normalizedCurrency = normalizeOptionalCurrency(currency);
+
+        return expenseSummaryCache.getOrLoadCategoryBreakdown(
+                principal.getId(),
+                window.startDate(),
+                window.endDate(),
+                normalizedCurrency,
+                () -> readTxOperations.execute(status ->
+                        loadCategoryBreakdown(principal.getId(), window, normalizedCurrency)));
+    }
+
+    private MonthlyExpenseSummaryResponse loadMonthlySummary(
+            Long userId,
+            YearMonth period,
+            String normalizedCurrency) {
         LocalDate startDate = period.atDay(1);
         LocalDate endDate = period.atEndOfMonth();
 
         List<CurrencySpendingProjection> rows = expenseRepository.summarizeByCurrency(
-                principal.getId(), startDate, endDate, normalizedCurrency);
+                userId, startDate, endDate, normalizedCurrency);
 
         List<CurrencySummaryResponse> byCurrency = rows.stream()
                 .map(ExpenseAnalyticsService::toCurrencySummary)
@@ -77,20 +129,12 @@ public class ExpenseAnalyticsService {
                 byCurrency);
     }
 
-    @Transactional(readOnly = true)
-    public CategoryBreakdownResponse getCategoryBreakdown(
-            Integer year,
-            Integer month,
-            LocalDate startDate,
-            LocalDate endDate,
-            String currency,
-            UserPrincipal currentUser) {
-        UserPrincipal principal = requirePrincipal(currentUser);
-        DateWindow window = resolveDateWindow(year, month, startDate, endDate);
-        String normalizedCurrency = normalizeOptionalCurrency(currency);
-
+    private CategoryBreakdownResponse loadCategoryBreakdown(
+            Long userId,
+            DateWindow window,
+            String normalizedCurrency) {
         List<CategorySpendingProjection> rows = expenseRepository.summarizeByCategory(
-                principal.getId(), window.startDate(), window.endDate(), normalizedCurrency);
+                userId, window.startDate(), window.endDate(), normalizedCurrency);
 
         Map<String, BigDecimal> totalsByCurrency = new LinkedHashMap<>();
         for (CategorySpendingProjection row : rows) {
@@ -110,6 +154,14 @@ public class ExpenseAnalyticsService {
                 window.endDate(),
                 totalCount,
                 items);
+    }
+
+    private static TransactionOperations createReadOnlyTemplate(PlatformTransactionManager transactionManager) {
+        TransactionTemplate template = new TransactionTemplate(
+                Objects.requireNonNull(transactionManager, "transactionManager must not be null"));
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+        template.setReadOnly(true);
+        return template;
     }
 
     private YearMonth resolveYearMonth(Integer year, Integer month) {

@@ -49,6 +49,8 @@ spring:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       timeout: 2000ms
+      repositories:
+        enabled: false
 
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
@@ -95,3 +97,21 @@ app:
     optimistic-lock-max-attempts: 5
     optimistic-lock-initial-backoff-ms: 10
     optimistic-lock-max-backoff-ms: 50
+  cache:
+    enabled: true
+    summary-ttl: 10m
+    summary-ttl-jitter: 2m
+    stampede-lock-lease: 3s
+    stampede-lock-wait-timeout: 250ms
+  rate-limit:
+    enabled: true
+    trust-forwarded-headers: false
+    auth:
+      capacity: 10
+      window: 1m
+    expenses-write:
+      capacity: 30
+      window: 1m
+    expenses-read:
+      capacity: 120
+      window: 1m

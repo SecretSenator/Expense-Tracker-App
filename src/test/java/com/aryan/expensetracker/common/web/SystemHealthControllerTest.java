@@ -7,11 +7,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.aryan.expensetracker.common.exception.GlobalExceptionHandler;
 import com.aryan.expensetracker.config.SecurityConfig;
+import com.aryan.expensetracker.ratelimit.RateLimitDecision;
+import com.aryan.expensetracker.ratelimit.RateLimiter;
 import com.aryan.expensetracker.security.JwtAccessDeniedHandler;
 import com.aryan.expensetracker.security.JwtAuthenticationEntryPoint;
 import com.aryan.expensetracker.security.JwtService;
 import com.aryan.expensetracker.security.TokenStore;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -35,6 +40,14 @@ class SystemHealthControllerTest {
 
     @MockitoBean
     private TokenStore tokenStore;
+
+    @MockitoBean
+    private RateLimiter rateLimiter;
+
+    @BeforeEach
+    void setUp() {
+        when(rateLimiter.tryConsume(any(), any(), any())).thenReturn(RateLimitDecision.bypassed(120L));
+    }
 
     @Test
     void pingReturnsOkWithCorrelationHeader() throws Exception {

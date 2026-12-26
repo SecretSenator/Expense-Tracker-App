@@ -1,11 +1,15 @@
 package com.aryan.expensetracker.config;
 
+import com.aryan.expensetracker.ratelimit.RateLimitFilter;
+import com.aryan.expensetracker.ratelimit.RateLimitProperties;
+import com.aryan.expensetracker.ratelimit.RateLimiter;
 import com.aryan.expensetracker.security.JwtAccessDeniedHandler;
 import com.aryan.expensetracker.security.JwtAuthenticationEntryPoint;
 import com.aryan.expensetracker.security.JwtAuthenticationFilter;
 import com.aryan.expensetracker.security.JwtProperties;
 import com.aryan.expensetracker.security.JwtService;
 import com.aryan.expensetracker.security.TokenStore;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -23,11 +27,11 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 
 /**
  * Stateless Spring Security 6 configuration enforcing JWT Bearer authentication,
- * Redis JTI revocation checks, RFC 7807 error responses, and RBAC rules.
+ * Redis JTI revocation checks, distributed rate limiting, RFC 7807 error responses, and RBAC rules.
  */
 @Configuration
 @EnableMethodSecurity
-@EnableConfigurationProperties(JwtProperties.class)
+@EnableConfigurationProperties({JwtProperties.class, RateLimitProperties.class})
 public class SecurityConfig {
 
     @Bean
@@ -45,6 +49,9 @@ public class SecurityConfig {
             HttpSecurity http,
             JwtService jwtService,
             TokenStore tokenStore,
+            RateLimiter rateLimiter,
+            RateLimitProperties rateLimitProperties,
+            ObjectMapper objectMapper,
             JwtAuthenticationEntryPoint authenticationEntryPoint,
             JwtAccessDeniedHandler accessDeniedHandler) throws Exception {
         return http
@@ -77,6 +84,9 @@ public class SecurityConfig {
                 .addFilterBefore(
                         new JwtAuthenticationFilter(jwtService, tokenStore),
                         UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(
+                        new RateLimitFilter(rateLimiter, rateLimitProperties, objectMapper),
+                        JwtAuthenticationFilter.class)
                 .build();
     }
 }

@@ -4,8 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.common.exception.BusinessValidationException;
 import com.aryan.expensetracker.common.exception.UnauthorizedException;
 import com.aryan.expensetracker.domain.entity.Role;
@@ -20,25 +22,54 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionOperations;
 
 class ExpenseAnalyticsServiceTest {
 
     private static final Instant FIXED_NOW = Instant.parse("2026-12-24T12:00:00Z");
 
     private ExpenseRepository expenseRepository;
+    private ExpenseSummaryCache passThroughCache;
     private ExpenseAnalyticsService analyticsService;
     private UserPrincipal userPrincipal;
 
     @BeforeEach
     void setUp() {
         expenseRepository = mock(ExpenseRepository.class);
+        passThroughCache = new ExpenseSummaryCache() {
+            @Override
+            public MonthlyExpenseSummaryResponse getOrLoadMonthlySummary(
+                    Long userId, YearMonth period, String currency,
+                    Supplier<MonthlyExpenseSummaryResponse> loader) {
+                return loader.get();
+            }
+
+            @Override
+            public CategoryBreakdownResponse getOrLoadCategoryBreakdown(
+                    Long userId, LocalDate startDate, LocalDate endDate, String currency,
+                    Supplier<CategoryBreakdownResponse> loader) {
+                return loader.get();
+            }
+
+            @Override
+            public void evictForUserMonth(Long userId, YearMonth period) {
+            }
+
+            @Override
+            public void evictAllForUser(Long userId) {
+            }
+        };
         analyticsService = new ExpenseAnalyticsService(
                 expenseRepository,
+                passThroughCache,
+                TransactionOperations.withoutTransaction(),
                 Clock.fixed(FIXED_NOW, ZoneOffset.UTC));
 
         User user = new User("u1@example.com", "hash", "User One", Role.ROLE_USER);
@@ -130,5 +161,43 @@ class ExpenseAnalyticsServiceTest {
                 .isInstanceOf(BusinessValidationException.class);
         assertThatThrownBy(() -> analyticsService.getMonthlySummary(2026, 12, null, null))
                 .isInstanceOf(UnauthorizedException.class);
+    }
+
+    @Test
+    void returnsCachedSummaryDirectlyWithoutHittingRepositoryOnCacheHit() {
+        MonthlyExpenseSummaryResponse cached = new MonthlyExpenseSummaryResponse(
+                2026, 12, LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 31), 0L, List.of());
+        ExpenseSummaryCache stubHitCache = new ExpenseSummaryCache() {
+            @Override
+            public MonthlyExpenseSummaryResponse getOrLoadMonthlySummary(
+                    Long userId, YearMonth period, String currency,
+                    Supplier<MonthlyExpenseSummaryResponse> loader) {
+                return cached;
+            }
+
+            @Override
+            public CategoryBreakdownResponse getOrLoadCategoryBreakdown(
+                    Long userId, LocalDate startDate, LocalDate endDate, String currency,
+                    Supplier<CategoryBreakdownResponse> loader) {
+                return loader.get();
+            }
+
+            @Override
+            public void evictForUserMonth(Long userId, YearMonth period) {
+            }
+
+            @Override
+            public void evictAllForUser(Long userId) {
+            }
+        };
+        ExpenseAnalyticsService cachedService = new ExpenseAnalyticsService(
+                expenseRepository,
+                stubHitCache,
+                TransactionOperations.withoutTransaction(),
+                Clock.fixed(FIXED_NOW, ZoneOffset.UTC));
+
+        MonthlyExpenseSummaryResponse result = cachedService.getMonthlySummary(2026, 12, "INR", userPrincipal);
+        assertThat(result).isSameAs(cached);
+        verifyNoInteractions(expenseRepository);
     }
 }

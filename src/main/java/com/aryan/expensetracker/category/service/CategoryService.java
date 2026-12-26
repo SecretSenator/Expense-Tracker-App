@@ -1,5 +1,6 @@
 package com.aryan.expensetracker.category.service;
 
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.category.dto.CategoryResponse;
 import com.aryan.expensetracker.category.dto.CreateCategoryRequest;
 import com.aryan.expensetracker.category.dto.UpdateCategoryRequest;
@@ -21,6 +22,8 @@ import java.util.Objects;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Manages system-visible and user-owned expense categories with ownership enforcement
@@ -34,18 +37,21 @@ public class CategoryService {
     private final MonthlyBudgetRepository monthlyBudgetRepository;
     private final UserRepository userRepository;
     private final ResourceAccessGuard resourceAccessGuard;
+    private final ExpenseSummaryCache expenseSummaryCache;
 
     public CategoryService(
             CategoryRepository categoryRepository,
             ExpenseRepository expenseRepository,
             MonthlyBudgetRepository monthlyBudgetRepository,
             UserRepository userRepository,
-            ResourceAccessGuard resourceAccessGuard) {
+            ResourceAccessGuard resourceAccessGuard,
+            ExpenseSummaryCache expenseSummaryCache) {
         this.categoryRepository = categoryRepository;
         this.expenseRepository = expenseRepository;
         this.monthlyBudgetRepository = monthlyBudgetRepository;
         this.userRepository = userRepository;
         this.resourceAccessGuard = resourceAccessGuard;
+        this.expenseSummaryCache = Objects.requireNonNull(expenseSummaryCache, "expenseSummaryCache must not be null");
     }
 
     @Transactional(readOnly = true)
@@ -128,9 +134,13 @@ public class CategoryService {
                     });
         }
 
+        String previousName = category.getName();
         category.updateDetails(trimmedName, request.description());
         try {
             Category saved = categoryRepository.saveAndFlush(category);
+            if (!Objects.equals(previousName, saved.getName())) {
+                evictUserSummariesAfterCommit(principal.getId());
+            }
             return CategoryResponse.from(saved);
         } catch (DataIntegrityViolationException ex) {
             throw new ConflictException(
@@ -194,6 +204,19 @@ public class CategoryService {
             throw new ResourceNotFoundException("Category " + categoryId + " not found");
         }
         return category;
+    }
+
+    private void evictUserSummariesAfterCommit(Long userId) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    expenseSummaryCache.evictAllForUser(userId);
+                }
+            });
+        } else {
+            expenseSummaryCache.evictAllForUser(userId);
+        }
     }
 
     private static UserPrincipal requirePrincipal(UserPrincipal currentUser) {

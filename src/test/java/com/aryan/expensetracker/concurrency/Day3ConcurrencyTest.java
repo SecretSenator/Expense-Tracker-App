@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.aryan.expensetracker.budget.service.BudgetSpendingTracker;
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.category.service.CategoryService;
 import com.aryan.expensetracker.common.concurrency.OptimisticLockProperties;
 import com.aryan.expensetracker.common.concurrency.OptimisticLockRetryExecutor;
@@ -42,6 +43,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -388,6 +390,30 @@ class Day3ConcurrencyTest {
                     new IdempotencyProperties(Duration.ofHours(24), Duration.ofMillis(20), Duration.ofSeconds(10)),
                     Clock.fixed(Instant.parse("2026-12-22T12:00:00Z"), ZoneOffset.UTC));
 
+            ExpenseSummaryCache noOpSummaryCache = new ExpenseSummaryCache() {
+                @Override
+                public com.aryan.expensetracker.expense.dto.MonthlyExpenseSummaryResponse getOrLoadMonthlySummary(
+                        Long userId, YearMonth period, String currency,
+                        java.util.function.Supplier<com.aryan.expensetracker.expense.dto.MonthlyExpenseSummaryResponse> loader) {
+                    return loader.get();
+                }
+
+                @Override
+                public com.aryan.expensetracker.expense.dto.CategoryBreakdownResponse getOrLoadCategoryBreakdown(
+                        Long userId, LocalDate startDate, LocalDate endDate, String currency,
+                        java.util.function.Supplier<com.aryan.expensetracker.expense.dto.CategoryBreakdownResponse> loader) {
+                    return loader.get();
+                }
+
+                @Override
+                public void evictForUserMonth(Long userId, YearMonth period) {
+                }
+
+                @Override
+                public void evictAllForUser(Long userId) {
+                }
+            };
+
             this.expenseService = new ExpenseService(
                     expenseRepo,
                     userRepo,
@@ -396,6 +422,7 @@ class Day3ConcurrencyTest {
                     idempotencyService,
                     retryExecutor,
                     new ResourceAccessGuard(),
+                    noOpSummaryCache,
                     Clock.fixed(Instant.parse("2026-12-22T12:00:00Z"), ZoneOffset.UTC));
         }
 
