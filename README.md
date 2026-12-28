@@ -2,7 +2,7 @@
 
 A multi-user expense and monthly budget tracking backend built with **Java 17** and **Spring Boot 3**, backed by **MySQL 8.4**, **Flyway** schema migrations, and **Redis**.
 
-> For the full multi-day architecture roadmap and upcoming features, see [PROJECT_PLAN.md](PROJECT_PLAN.md).
+> For the full multi-day architecture roadmap and upcoming features, see [PROJECT_PLAN.md](PROJECT_PLAN.md available locally).
 
 ---
 
