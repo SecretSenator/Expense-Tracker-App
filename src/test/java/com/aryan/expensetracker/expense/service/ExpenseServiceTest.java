@@ -5,11 +5,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.aryan.expensetracker.budget.service.BudgetSpendingTracker;
+import com.aryan.expensetracker.cache.ExpenseSummaryCache;
 import com.aryan.expensetracker.category.service.CategoryService;
 import com.aryan.expensetracker.common.concurrency.OptimisticLockProperties;
 import com.aryan.expensetracker.common.concurrency.OptimisticLockRetryExecutor;
@@ -48,6 +50,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
@@ -73,6 +76,7 @@ class ExpenseServiceTest {
     private UserRepository userRepository;
     private MonthlyBudgetRepository budgetRepository;
     private CategoryService categoryService;
+    private ExpenseSummaryCache expenseSummaryCache;
     private ExpenseService expenseService;
 
     private User user1;
@@ -111,6 +115,7 @@ class ExpenseServiceTest {
                 new IdempotencyProperties(Duration.ofHours(24), Duration.ofMillis(50), Duration.ofSeconds(10)),
                 Clock.fixed(FIXED_NOW, ZoneOffset.UTC));
 
+        expenseSummaryCache = mock(ExpenseSummaryCache.class);
         BudgetSpendingTracker tracker = new BudgetSpendingTracker(budgetRepository);
         expenseService = new ExpenseService(
                 expenseRepository,
@@ -120,6 +125,7 @@ class ExpenseServiceTest {
                 idempotencyService,
                 retryExecutor,
                 new ResourceAccessGuard(),
+                expenseSummaryCache,
                 Clock.fixed(FIXED_NOW, ZoneOffset.UTC));
 
         user1 = new User("u1@example.com", "hash", "User One", Role.ROLE_USER);
@@ -177,6 +183,7 @@ class ExpenseServiceTest {
         assertThat(overallBudget.getSpentAmount()).isEqualByComparingTo("850.0000");
         assertThat(foodBudget.getSpentAmount()).isEqualByComparingTo("850.0000");
         assertThat(foodBudget.isAlert80Sent()).isTrue();
+        verify(expenseSummaryCache).evictForUserMonth(1L, YearMonth.of(2026, 12));
 
         // Currency mismatch against existing budget fails with 400 BusinessValidationException
         assertThatThrownBy(() -> expenseService.createExpense(
@@ -368,5 +375,32 @@ class ExpenseServiceTest {
         assertThatThrownBy(() -> expenseService.listExpensesFeed(
                 ExpenseFilterCriteria.empty(), "bad-cursor", 20, user1Principal))
                 .isInstanceOf(BusinessValidationException.class);
+    }
+
+    @Test
+    void evictsBothOldAndNewMonthCachesWhenUpdateChangesExpenseMonth() {
+        Expense existing = new Expense(
+                user1, foodCategory, new BigDecimal("200.00"), "INR",
+                "Lunch", "Cafe", LocalDate.of(2026, 11, 28), PaymentMethod.UPI);
+        ReflectionTestUtils.setField(existing, "id", 75L);
+        ReflectionTestUtils.setField(existing, "version", 0L);
+
+        when(expenseRepository.findWithDetailsById(75L)).thenReturn(Optional.of(existing));
+        when(categoryService.requireAccessibleActiveCategory(10L, user1Principal)).thenReturn(foodCategory);
+        when(expenseRepository.saveAndFlush(any(Expense.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        expenseService.updateExpense(
+                75L,
+                new UpdateExpenseRequest(
+                        10L, new BigDecimal("250.00"), "INR", "Moved lunch", "Cafe",
+                        LocalDate.of(2026, 12, 5), PaymentMethod.CARD, 0L),
+                user1Principal);
+
+        verify(expenseSummaryCache).evictForUserMonth(1L, YearMonth.of(2026, 11));
+        verify(expenseSummaryCache).evictForUserMonth(1L, YearMonth.of(2026, 12));
+
+        expenseService.deleteExpense(75L, user1Principal);
+        verify(expenseSummaryCache, times(2)).evictForUserMonth(1L, YearMonth.of(2026, 12));
+        verify(expenseSummaryCache, never()).evictAllForUser(any());
     }
 }

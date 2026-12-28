@@ -2,7 +2,7 @@
 
 A multi-user expense and monthly budget tracking backend built with **Java 17** and **Spring Boot 3**, backed by **MySQL 8.4**, **Flyway** schema migrations, and **Redis**.
 
-> For the full multi-day architecture roadmap and upcoming features, see [PROJECT_PLAN.md](PROJECT_PLAN.md).
+> For the full multi-day architecture roadmap and upcoming features, see [PROJECT_PLAN.md](PROJECT_PLAN.md available locally).
 
 ---
 
@@ -54,6 +54,22 @@ A multi-user expense and monthly budget tracking backend built with **Java 17** 
 | Category + 6-month date range feed (`LIMIT 20`) | `8.98 ms` (`Index Merge Intersection` + filesort) | `0.0499 ms` | `Index range scan` stopping after 20 rows (~180x faster) |
 | Monthly summary (`GROUP BY currency`, Dec 2026) | `22.0 ms` (51k-row `idx_expenses_user_id` scan) | `0.908 ms` | `Covering index range scan` on `idx_expenses_user_deleted_date_summary` (~24x faster) |
 | Category breakdown (`GROUP BY category_id, currency`, Dec 2026) | `23.7 ms` (51k-row scan + 2,138 category lookups) | `1.29 ms` | `Covering index range scan` on `idx_expenses_user_deleted_date_summary` (~18x faster) |
+
+### 7. Redis Caching Depth & Distributed Rate Limiting (Day 5)
+- Configured [RedisConfig.java](src/main/java/com/aryan/expensetracker/config/RedisConfig.java) (`@EnableCaching`, `RedisTemplate<String, Object>`, `RedisCacheManager`) with a dedicated `GenericJackson2JsonRedisSerializer` (`JavaTimeModule`, ISO-8601 dates, `BigDecimal` float precision, and constrained `BasicPolymorphicTypeValidator` without mutating the MVC `ObjectMapper`) and randomized TTL jitter via [CacheProperties.java](src/main/java/com/aryan/expensetracker/cache/CacheProperties.java) (`app.cache.*` in [application.yml](src/main/resources/application.yml)).
+- Implemented cache-aside analytics caching in [ExpenseSummaryCache.java](src/main/java/com/aryan/expensetracker/cache/ExpenseSummaryCache.java) and [RedisExpenseSummaryCache.java](src/main/java/com/aryan/expensetracker/cache/RedisExpenseSummaryCache.java) under `summary:v1:{userId}:{yyyy-MM}:monthly:{currency}` and `summary:v1:{userId}:{yyyy-MM}:categories:{currency}` (plus bounded custom date-range keys), featuring:
+  - Per-key `SET NX PX` stampede coalescing with atomic Lua lock release and graceful fallback to MySQL on Redis errors.
+  - Scan-free deterministic eviction via Lua index sets (`summary:v1:idx:{userId}:{yyyy-MM}` / `user` / `user-wide`), invoked post-commit in [ExpenseService.java](src/main/java/com/aryan/expensetracker/expense/service/ExpenseService.java) (evicting both old and new months on date edits and skipping replay no-ops) and [CategoryService.java](src/main/java/com/aryan/expensetracker/category/service/CategoryService.java) (evicting user summaries after commit on category rename).
+  - Non-transactional outer read paths in [ExpenseAnalyticsService.java](src/main/java/com/aryan/expensetracker/expense/service/ExpenseAnalyticsService.java) (`TransactionTemplate` scoped inside the cache-miss loader) so Redis cache hits acquire zero HikariCP JDBC connections (`0` SQL statements).
+- Implemented distributed Redis Token Bucket rate limiting via [RedisRateLimiter.java](src/main/java/com/aryan/expensetracker/ratelimit/RedisRateLimiter.java) (atomic Lua script using exact `capacity * windowMs` integer scaling, `PEXPIRE` cleanup, fail-open on Redis errors, and Micrometer counters) and [RateLimitFilter.java](src/main/java/com/aryan/expensetracker/ratelimit/RateLimitFilter.java) wired after `JwtAuthenticationFilter` in [SecurityConfig.java](src/main/java/com/aryan/expensetracker/config/SecurityConfig.java).
+  - Enforces IP-scoped quotas on `/api/v1/auth/**` (`10/min`) and user-scoped quotas on `/api/v1/expenses/**`, `/api/v1/budgets/**`, and `/api/v1/categories/**` (`30/min` writes, `120/min` reads), returning `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `429 Too Many Requests` (`Retry-After` + RFC 7807 `RATE_LIMIT_EXCEEDED`).
+- Verified 95 unit & `@WebMvcTest` tests (`RedisConfigSerializationTest`, `RedisExpenseSummaryCacheTest`, `RedisRateLimiterTest`, `RateLimitFilterTest`, updated service & security slice tests) plus real MySQL 8.4 + Redis 8.12 integration verification in [Day5RedisCacheAndRateLimitIT.java](src/test/java/com/aryan/expensetracker/integration/Day5RedisCacheAndRateLimitIT.java).
+
+#### HTTP End-to-End Latency Benchmark: MySQL Cache Miss vs. Redis Cache Hit (50,000 Rows, 200 Requests/Phase)
+| Endpoint | MySQL Cache Miss (p50 / p95 / p99) | Redis Cache Hit (p50 / p95 / p99) | p95 Improvement |
+| :--- | :--- | :--- | :--- |
+| `GET /api/v1/expenses/summary?year=2026&month=12` | `33.12 ms` / `44.11 ms` / `57.25 ms` | `0.71 ms` / `1.08 ms` / `1.26 ms` | **~41x faster** (`97.6%` reduction) |
+| `GET /api/v1/expenses/summary/categories?year=2026&month=12` | `37.73 ms` / `40.00 ms` / `42.63 ms` | `0.57 ms` / `0.80 ms` / `1.36 ms` | **~50x faster** (`98.0%` reduction) |
 
 ---
 

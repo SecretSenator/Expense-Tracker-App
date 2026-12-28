@@ -43,6 +43,10 @@ import com.aryan.expensetracker.expense.dto.UpdateExpenseRequest;
 import com.aryan.expensetracker.expense.service.ExpenseAnalyticsService;
 import com.aryan.expensetracker.expense.service.ExpenseService;
 import com.aryan.expensetracker.idempotency.IdempotencyService.IdempotentResult;
+import com.aryan.expensetracker.ratelimit.RateLimitDecision;
+import com.aryan.expensetracker.ratelimit.RateLimitFilter;
+import com.aryan.expensetracker.ratelimit.RateLimitProperties.PolicyConfig;
+import com.aryan.expensetracker.ratelimit.RateLimiter;
 import com.aryan.expensetracker.security.JwtAccessDeniedHandler;
 import com.aryan.expensetracker.security.JwtAuthenticationEntryPoint;
 import com.aryan.expensetracker.security.JwtService;
@@ -93,6 +97,9 @@ class ExpenseBudgetCategoryWebMvcTest {
     @Autowired
     private JwtService jwtService;
 
+    @Autowired
+    private StubRateLimiter rateLimiter;
+
     @MockitoBean
     private CategoryService categoryService;
 
@@ -109,6 +116,7 @@ class ExpenseBudgetCategoryWebMvcTest {
 
     @BeforeEach
     void setUp() {
+        rateLimiter.reset();
         User user = new User("user1@example.com", "hash", "User One", Role.ROLE_USER);
         ReflectionTestUtils.setField(user, "id", 1L);
         userToken = jwtService.generateAccessToken(UserPrincipal.fromUser(user), "sid-1").token();
@@ -398,8 +406,31 @@ class ExpenseBudgetCategoryWebMvcTest {
                 .andExpect(status().isNoContent());
     }
 
+    @Test
+    void enforcesAuthenticatedUserExpenseRateLimitWithHeadersAnd429() throws Exception {
+        rateLimiter.setBlockingSubject("user:1", 2L, 30L);
+
+        mockMvc.perform(get("/api/v1/expenses/summary")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(header().string(RateLimitFilter.HEADER_LIMIT, "2"))
+                .andExpect(header().string(RateLimitFilter.HEADER_REMAINING, "1"));
+
+        mockMvc.perform(get("/api/v1/expenses/summary")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + userToken))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, "30"))
+                .andExpect(header().string(RateLimitFilter.HEADER_REMAINING, "0"))
+                .andExpect(jsonPath("$.errorCode").value("RATE_LIMIT_EXCEEDED"));
+    }
+
     @TestConfiguration
     static class StubTokenStoreConfig {
+
+        @Bean
+        StubRateLimiter rateLimiter() {
+            return new StubRateLimiter();
+        }
 
         @Bean
         TokenStore tokenStore() {
@@ -427,6 +458,38 @@ class ExpenseBudgetCategoryWebMvcTest {
                     return false;
                 }
             };
+        }
+    }
+
+    static class StubRateLimiter implements RateLimiter {
+
+        private String blockedSubject;
+        private long limit;
+        private long retryAfter;
+        private boolean firstAllowed = true;
+
+        void reset() {
+            blockedSubject = null;
+            firstAllowed = true;
+        }
+
+        void setBlockingSubject(String subject, long limit, long retryAfter) {
+            this.blockedSubject = subject;
+            this.limit = limit;
+            this.retryAfter = retryAfter;
+            this.firstAllowed = true;
+        }
+
+        @Override
+        public RateLimitDecision tryConsume(String policyName, String subject, PolicyConfig policy) {
+            if (blockedSubject != null && blockedSubject.equals(subject)) {
+                if (firstAllowed) {
+                    firstAllowed = false;
+                    return new RateLimitDecision(true, true, limit, limit - 1, 0L, 60L);
+                }
+                return new RateLimitDecision(false, true, limit, 0L, retryAfter, 60L);
+            }
+            return RateLimitDecision.bypassed(policy.capacity());
         }
     }
 }

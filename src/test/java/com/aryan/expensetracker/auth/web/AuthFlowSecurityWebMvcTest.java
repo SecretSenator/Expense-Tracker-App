@@ -20,6 +20,10 @@ import com.aryan.expensetracker.config.SecurityConfig;
 import com.aryan.expensetracker.domain.entity.Role;
 import com.aryan.expensetracker.domain.entity.User;
 import com.aryan.expensetracker.domain.repository.UserRepository;
+import com.aryan.expensetracker.ratelimit.RateLimitDecision;
+import com.aryan.expensetracker.ratelimit.RateLimitFilter;
+import com.aryan.expensetracker.ratelimit.RateLimitProperties.PolicyConfig;
+import com.aryan.expensetracker.ratelimit.RateLimiter;
 import com.aryan.expensetracker.security.CustomUserDetailsService;
 import com.aryan.expensetracker.security.JwtAccessDeniedHandler;
 import com.aryan.expensetracker.security.JwtAuthenticationEntryPoint;
@@ -55,6 +59,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 
 @WebMvcTest(controllers = {AuthController.class, UserController.class, AdminUserController.class})
 @Import({
@@ -84,6 +89,9 @@ class AuthFlowSecurityWebMvcTest {
     @Autowired
     private InMemoryTokenStore tokenStore;
 
+    @Autowired
+    private InMemoryAuthRateLimiter rateLimiter;
+
     @MockitoBean
     private UserRepository userRepository;
 
@@ -93,6 +101,7 @@ class AuthFlowSecurityWebMvcTest {
     @BeforeEach
     void setUp() {
         tokenStore.clear();
+        rateLimiter.reset();
         usersById = new ConcurrentHashMap<>();
         idSequence = new AtomicLong(1);
 
@@ -340,6 +349,34 @@ class AuthFlowSecurityWebMvcTest {
                 .andExpect(jsonPath("$.errorCode").value("BUSINESS_RULE_VIOLATION"));
     }
 
+    @Test
+    void rejectsAuthBurstExceedingRateLimitWith429AndRetryAfterHeaders() throws Exception {
+        rateLimiter.setAuthCapacity(2);
+        LoginRequest loginReq = new LoginRequest("user1@example.com", "User1Pass!");
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(loginReq)))
+                .andExpect(status().isOk())
+                .andExpect(header().string(RateLimitFilter.HEADER_LIMIT, "2"))
+                .andExpect(header().string(RateLimitFilter.HEADER_REMAINING, "1"));
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(loginReq)))
+                .andExpect(status().isOk())
+                .andExpect(header().string(RateLimitFilter.HEADER_REMAINING, "0"));
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(loginReq)))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists(HttpHeaders.RETRY_AFTER))
+                .andExpect(header().string(RateLimitFilter.HEADER_REMAINING, "0"))
+                .andExpect(jsonPath("$.errorCode").value("RATE_LIMIT_EXCEEDED"))
+                .andExpect(jsonPath("$.correlationId").exists());
+    }
+
     private JsonNode loginAndGetJson(String email, String password) throws Exception {
         MvcResult result = mockMvc.perform(post("/api/v1/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -373,6 +410,39 @@ class AuthFlowSecurityWebMvcTest {
         @Bean
         InMemoryTokenStore tokenStore() {
             return new InMemoryTokenStore();
+        }
+
+        @Bean
+        InMemoryAuthRateLimiter rateLimiter() {
+            return new InMemoryAuthRateLimiter();
+        }
+    }
+
+    static class InMemoryAuthRateLimiter implements RateLimiter {
+
+        private long authCapacity = Long.MAX_VALUE;
+        private final Map<String, Long> counters = new ConcurrentHashMap<>();
+
+        void reset() {
+            authCapacity = Long.MAX_VALUE;
+            counters.clear();
+        }
+
+        void setAuthCapacity(long capacity) {
+            this.authCapacity = capacity;
+            this.counters.clear();
+        }
+
+        @Override
+        public RateLimitDecision tryConsume(String policyName, String subject, PolicyConfig policy) {
+            if ("auth".equals(policyName) && authCapacity != Long.MAX_VALUE) {
+                long used = counters.merge(policyName + ":" + subject, 1L, Long::sum);
+                if (used <= authCapacity) {
+                    return new RateLimitDecision(true, true, authCapacity, authCapacity - used, 0L, 60L);
+                }
+                return new RateLimitDecision(false, true, authCapacity, 0L, 15L, 60L);
+            }
+            return RateLimitDecision.bypassed(policy.capacity());
         }
     }
 
